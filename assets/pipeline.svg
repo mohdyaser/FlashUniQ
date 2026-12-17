@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131a24"/>
+    </linearGradient>
+    <linearGradient id="accent1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="accent2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="1" y="1" width="958" height="408" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" fill="#f0f6fc" font-size="19" font-weight="700">FlashUniQ — Architecture &amp; Inference Pipeline</text>
+  <text x="28" y="58" fill="#8b949e" font-size="12.5">Zero-calibration universal 1 KB 2D codebook + H₁₆ rotation + scale-invariant 2-stage Exact MIPS LM Head</text>
+
+  <!-- Section 1: Offline Conversion -->
+  <rect x="24" y="76" width="912" height="136" rx="10" fill="#161b22" stroke="#263241" stroke-width="1"/>
+  <rect x="24" y="76" width="4" height="136" rx="2" fill="url(#accent1)"/>
+  <text x="42" y="99" fill="#38bdf8" font-size="12" font-weight="700" letter-spacing="0.8">1. OFFLINE ZERO-CALIBRATION CONVERSION (~7–30 SECONDS ON CPU · NO IMATRIX / NO DATASET)</text>
+
+  <!-- Step 1 -->
+  <rect x="42" y="114" width="184" height="82" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="134" y="138" text-anchor="middle" fill="#f0f6fc" font-size="13.5" font-weight="700">Any Input GGUF</text>
+  <text x="134" y="158" text-anchor="middle" fill="#8b949e" font-size="11.5">BF16 · Q8 · Q4_K_XL</text>
+  <text x="134" y="176" text-anchor="middle" fill="#8b949e" font-size="11.5">Dense · MoE · Looped</text>
+
+  <line x1="228" y1="155" x2="262" y2="155" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Step 2 -->
+  <rect x="268" y="114" width="196" height="82" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="366" y="138" text-anchor="middle" fill="#7dd3fc" font-size="13.5" font-weight="700">H₁₆ Hadamard Rotate</text>
+  <text x="366" y="158" text-anchor="middle" fill="#8b949e" font-size="11.5">Flattens weight outliers</text>
+  <text x="366" y="176" text-anchor="middle" fill="#8b949e" font-size="11.5">Orthogonal · 0 extra bytes</text>
+
+  <line x1="466" y1="155" x2="500" y2="155" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Step 3 -->
+  <rect x="506" y="114" width="206" height="82" rx="8" fill="#0d1117" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="609" y="138" text-anchor="middle" fill="#f0f6fc" font-size="13.5" font-weight="700">Universal 2D VQ (K=256)</text>
+  <text x="609" y="158" text-anchor="middle" fill="#38bdf8" font-size="11.5" font-weight="600">1 KB fixed codebook · 4.25 bpw</text>
+  <text x="609" y="176" text-anchor="middle" fill="#8b949e" font-size="11.5">O(1) 2D Voronoi LUT encode</text>
+
+  <line x1="714" y1="155" x2="748" y2="155" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Step 4 -->
+  <rect x="754" y="114" width="166" height="82" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="837" y="138" text-anchor="middle" fill="#f0f6fc" font-size="13.5" font-weight="700">FlashUniQ GGUF</text>
+  <text x="837" y="158" text-anchor="middle" fill="#34d399" font-size="11.5" font-weight="600">−10% to −70% smaller</text>
+  <text x="837" y="176" text-anchor="middle" fill="#8b949e" font-size="11">Norms / K,V / routers spared</text>
+
+  <!-- Section 2: Metal Runtime -->
+  <rect x="24" y="230" width="912" height="156" rx="10" fill="#161b22" stroke="#263241" stroke-width="1"/>
+  <rect x="24" y="230" width="4" height="156" rx="2" fill="url(#accent2)"/>
+  <text x="42" y="253" fill="#34d399" font-size="12" font-weight="700" letter-spacing="0.8">2. APPLE SILICON METAL RUNTIME (PATCHED GGML-METAL BACKEND)</text>
+
+  <!-- Left kernel card -->
+  <rect x="42" y="268" width="430" height="102" rx="8" fill="#0d1117" stroke="#2b4c3f" stroke-width="1.2"/>
+  <text x="58" y="290" fill="#34d399" font-size="13.5" font-weight="700">A. Fused Shared-Memory VQ2D_K256 + H₁₆ Kernel</text>
+  <text x="58" y="311" fill="#c9d1d9" font-size="11.8">• Loads 1 KB universal codebook once/TG into 32-bank SRAM</text>
+  <text x="58" y="331" fill="#c9d1d9" font-size="11.8">• Applies H₁₆ on-the-fly to activations in SIMD registers</text>
+  <text x="58" y="351" fill="#c9d1d9" font-size="11.8">• Native GPU FMA (~237 GB/s on M5 Pro) · Dense &amp; MoE</text>
+
+  <!-- Right kernel card -->
+  <rect x="490" y="268" width="430" height="102" rx="8" fill="#0d1117" stroke="#363462" stroke-width="1.2"/>
+  <text x="506" y="290" fill="#a5b4fc" font-size="13.5" font-weight="700">B. Exact 2-Stage MIPS LM Head (No Offline Prep)</text>
+  <text x="506" y="311" fill="#c9d1d9" font-size="11.8">• Builds 2-bit sketch on-GPU at load (&lt;50 ms) from Q8/Q6/Q5</text>
+  <text x="506" y="331" fill="#c9d1d9" font-size="11.8">• Stage 1 scan (3.8× less traffic) → Strided Top-2 (≤0.8% vocab)</text>
+  <text x="506" y="351" fill="#c9d1d9" font-size="11.8">• Stage 2 exact dot product · Scale-invariant · 100% bit-exact</text>
+</svg>

@@ -1,0 +1,13 @@
+# Build artifacts & compiled libraries
+llama-src/
+llama-build/
+converter/*.dylib
+converter/*.so
+__pycache__/
+*.pyc
+.DS_Store
+
+# Model weights
+*.gguf
+*.partial
+models/

@@ -1,0 +1,125 @@
+# FlashUniQ
+
+**Zero-calibration universal 2D codebook quantization (`VQ2D_K256 + H₁₆`) + scale-invariant Exact 2-Stage MIPS LM Head for Apple Silicon Metal (`llama.cpp`).**
+
+Convert any GGUF model (`BF16`, `Q8`, `Q4_K_XL`, `NVFP4`) in **7–30 seconds** with **zero calibration dataset / imatrix** and run it faster and smaller on Mac.
+
+![FlashUniQ Architecture Pipeline](assets/pipeline.svg)
+
+---
+
+## Benchmarks (Apple M5 Pro, 64 GB Unified Memory)
+
+Tested across **6 models, 4 distinct architecture families** (Hybrid Gated-DeltaNet MoE, Dense SWA/Shared-KV, 2× Looped Dense 3B, 3× Looped NVFP4 MoE), and **4 source precisions** (`BF16`, `UD-Q8_K_XL`, `UD-Q4_K_XL`, native `NVFP4`).
+
+![Cross-Architecture Speedup and Accuracy](assets/benchmarks.svg)
+
+### 1. Cross-Architecture Speed, Size & Accuracy
+
+Accuracy is evaluated on the Unsloth 4-benchmark suite (**MMLU-Pro, GSM8K, MATH-500, CRUXEval-O**; 300 Q for Qwen4, 160 Q for all others, greedy decoding).
+
+| Model | Architecture | Source Quant | Size (Before → After) | Convert Time | Single-Stream Speedup | Unsloth Accuracy (Before → After) |
+|---|---|---|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** | Hybrid Gated-DeltaNet MoE (248k) | `UD-Q4_K_XL` | 36.24 → **31.18 GB** (−14.0%) | ~40s | **+28.4%** *(w/ MTP)* | **89.00% → 89.00%** *(+0.00 pp)* |
+| **Gemma 4 31B** | Dense SWA/Full + Shared KV (262k) | `UD-Q4_K_XL` | 18.82 → **16.90 GB** (−10.2%) | ~25s | **+1.2% / +5.5%** *(steady/cold)* | **88.12% → 88.12%** *(+0.00 pp)* |
+| **Gemma 4 31B Q8** | Dense SWA/Full + Shared KV (262k) | `UD-Q8_K_XL` | 35.02 → **18.41 GB** (−47.4%) | ~25s | **+71.0%** *(1.71×, w/ MIPS)* | **89.38% → 88.12%** *(−1.25 pp, ties UD-Q4)* |
+| **Gemma 4 12B** | Dense SWA/Full + Shared KV (262k) | `BF16` | 23.83 → **7.22 GB** (−69.7%) | **9.0s** | **+142.4%** *(2.42×, w/ MIPS)* | **86.25% → 83.75%** *(−2.50 pp)* |
+| **Nanbeige4.3-3B** | 2× Looped Dense 3B (166k untied) | `BF16` | 8.34 → **2.84 GB** (−66.0%) | **7.0s** | **+154.2%** *(2.54×; +3.2% vs Q4_K_M)* | **65.62% → 61.88%** *(exact tie w/ official Q4_K_M)* |
+| **Inkling-2-Mini** | 3× Looped Sparse MoE (201k, NVFP4) | `UD-Q4_K_XL` | 17.63 → **15.92 GB** (−9.7%) | 29.5s | **+6.6%** *(+2.8% batched)* | **81.88% → 81.88%** *(+0.00 pp)* |
+
+### 2. Multi-Token Prediction (MTP) / Speculative Decoding
+
+FlashUniQ was also briefly tested with MTP speculative decoding and showed a clear additive advantage on top of weight compression:
+
+| Model | Config | Measured Decode Speed | Notes |
+|---|---|---:|---|
+| **Qwen4-35B-A3B** | `UD-Q4_K_XL` baseline | 55.86 tok/s | Single-stream (`N=90`) |
+| **Qwen4-35B-A3B** | **FlashUniQ + built-in MTP** | **71.71 tok/s (+28.4%)** | 89.00% exact tie (300-Q) |
+| **Gemma 4 12B** | Unsloth `BF16 + MTP + ngram-mod` | ~25–30 tok/s | 23.83 GB + draft model |
+| **Gemma 4 12B** | **FlashUniQ (`MIPS=1, MTP=0`)** | **30.39 tok/s** | 7.22 GB, pure 1-tok decode |
+| **Gemma 4 12B** | **FlashUniQ + MTP + ngram-mod (`MIPS=0`)** | **52.73 tok/s** | 80% draft accept (`270/337`), ~2× `BF16 + MTP` |
+
+> **Tip for MTP:** Set `MIPS_LM_HEAD=0` when running speculative verification (`MTP` / `ngram-mod`), where Metal's tiled `mul_mm` amortizes the LM head across drafted tokens (`52.73` vs `42.94 tok/s`). Keep `MIPS_LM_HEAD=1` for pure single-token decode (`MTP=0`) for a bit-exact +3.5% to +10% boost.
+
+### Context Window Note
+* **Benchmarked windows:** Single-stream speed tests ran at `2k–8k` context (`15k–30k` during batched 160-Q evaluations), and long-context serving was verified up to **`128k`** (`-c 128000 --kv-unified`) in OpenCode.
+* **Scaling behavior:** FlashUniQ works identically at higher context windows (`128k+`), but the **relative speedup percentage decreases at very long filled contexts** as KV-cache attention bandwidth grows relative to weight-loading bandwidth.
+
+---
+
+## How It Works
+
+1. **Hadamard Rotation (`H₁₆`):** Rotates every 16-weight block offline to flatten outliers into an isotropic Gaussian — orthogonal, zero extra storage.
+2. **Universal 1 KB 2D Codebook (`VQ2D_K256`, 4.25 bpw):** Pairs weights in 2D and maps them via an `O(1)` Voronoi grid to a single fixed 256-entry codebook (`converter/C256.npy`) shared across all models. At inference, Metal loads the 1 KB codebook once per threadgroup into 32-bank SRAM and runs native FMA.
+3. **Automatic Sensitive-Tensor Sparing:** Norms, biases, convs, routers, `attn_k/v`, loop control gates, embeddings, and LM heads are spared (or quantized to lossless `Q8_0` when converting from `BF16`/`F16`).
+4. **Exact 2-Stage MIPS LM Head:** On-GPU at load time (<50 ms), builds a 2-bit sketch of `Q8_0`/`Q6_K`/`Q5_K` LM heads (`vocab ≥ 100k`), filters via **unconditional strided Top-2** (`≤0.8%` of vocab, scale-invariant across softcapped & non-softcapped models), and computes exact Stage-2 logits (100% bit-exact).
+
+---
+
+## Quickstart (Apple Silicon Mac)
+
+### Prerequisites
+* macOS on Apple Silicon (M1–M5), Xcode Command Line Tools (`clang`), `cmake`, Python 3.10+
+* A local `llama.cpp` or Unsloth `llama.cpp` (`~/.unsloth/llama.cpp`) installation
+
+### 1. Clone & Build the Patched Metal Backend
+```bash
+git clone https://github.com/mohdyaser/FlashUniQ.git
+cd FlashUniQ
+pip install -r converter/requirements.txt
+
+# Patches a local copy of llama.cpp (leaves your original install untouched)
+./metal/build_metal.sh ~/.unsloth/llama.cpp
+```
+
+### 2. Quantize Any GGUF Model (~7–30 Seconds)
+```bash
+# Dry-run to inspect which tensors will be converted vs spared
+python3 converter/flashuniq_convert.py \
+  --src /path/to/model.gguf \
+  --dst /path/to/model-flashuniq.gguf \
+  --inspect
+
+# Convert from BF16 / F16 / Q8 / UD-Q4_K_XL
+python3 converter/flashuniq_convert.py \
+  --src /path/to/model.gguf \
+  --dst /path/to/model-flashuniq.gguf
+
+# Tip: For native NVFP4 / Q4 models where you only want to compress Q8/FP layers:
+python3 converter/flashuniq_convert.py \
+  --src /path/to/model-UD-Q4_K_XL.gguf \
+  --dst /path/to/model-flashuniq.gguf \
+  --no-convert-q4
+```
+
+### 3. Run on Mac (`llama-server`)
+```bash
+# Standard decode (VQLUT_KERNEL=2 and MIPS=1 enabled by default)
+CTX_SIZE=8192 PORT=8080 ./scripts/run_mac.sh /path/to/model-flashuniq.gguf
+
+# Long context + MTP speculative decoding (e.g. Gemma 4 12B at 128k context)
+MIPS=0 CTX_SIZE=128000 ./scripts/run_mac.sh /path/to/gemma12b-flashuniq.gguf \
+  --kv-unified --jinja \
+  --model-draft /path/to/mtp-gemma-4-12b-it.gguf \
+  --spec-type ngram-mod,draft-mtp --spec-draft-n-max 3 \
+  --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64
+```
+
+Or run `llama-server` directly:
+```bash
+DYLD_LIBRARY_PATH="$PWD/llama-build/bin:$HOME/.unsloth/llama.cpp/build/bin" \
+VQLUT_KERNEL=2 MIPS_LM_HEAD=1 \
+"$HOME/.unsloth/llama.cpp/llama-server" \
+  -m /path/to/model-flashuniq.gguf -ngl 999 -fa on -c 8192 --port 8080
+```
+
+---
+
+## Current Scope & Limitations
+* **Apple Silicon Metal only** (CUDA/Vulkan ports are future work; includes a CPU dequantizer fallback in `ggml-quants.c`).
+* Tensors with inner dimension `ne00 % 256 != 0` (e.g., `ffn_down_exps` with `ne00=1152` on Inkling-2-Mini) are automatically left untouched.
+* Optimized for low-latency decode (`batch 1–8`); very large concurrent batches (`-np 12+`) fall back to dequant-based paths until a tiled `mul_mm` kernel is added.
+* Uses `GGML_TYPE_IQ4_XS` as the GGUF wire slot for `VQ2D_K256` (136 B / 256 weights = 4.25 bpw), so FlashUniQ GGUFs require the patched `libggml-metal` / `libggml-base`.
+
+## License
+MIT
