@@ -1,4 +1,4 @@
-# FlashUniQ
+# ![FlashUniQ](assets/flashuniq-banner.webp)
 
 **Zero-calibration universal 2D codebook quantization (`VQ2D_K256 + H₁₆`) + scale-invariant Exact 2-Stage MIPS LM Head for Apple Silicon Metal (`llama.cpp`).**
 
