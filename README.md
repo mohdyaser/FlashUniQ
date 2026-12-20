@@ -135,4 +135,4 @@ VQLUT_KERNEL=2 MIPS_LM_HEAD=0 \
 * Uses `GGML_TYPE_IQ4_XS` as the GGUF wire slot for `VQ2D_K256` (136 B / 256 weights = 4.25 bpw), so FlashUniQ GGUFs require the patched `libggml-metal` / `libggml-base`.
 
 ## License
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — see [`the-shop/mitnc`](https://github.com/the-shop/mitnc).
