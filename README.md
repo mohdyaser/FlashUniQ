@@ -1,8 +1,10 @@
 # ![FlashUniQ](assets/flashuniq-banner.webp)
 
-**Zero-calibration universal 2D codebook quantization (`VQ2D_K256 + H₁₆`) + scale-invariant Exact 2-Stage MIPS LM Head for Apple Silicon Metal (`llama.cpp`).**
+**Zero-calibration universal 2D codebook quantization (`VQ2D_K256 + H₁₆`) for Apple Silicon Metal (`llama.cpp`).** *(Optional experimental 2-Stage MIPS LM Head included.)*
 
 Convert any GGUF model (`BF16`, `Q8`, `Q4_K_XL`, `NVFP4`) in **7–30 seconds** with **zero calibration dataset / imatrix** and run it faster and smaller on Mac.
+
+> **Highlight (Qwen4-35B-A3B):** Starting from an already heavily quantized Unsloth `UD-Q4_K_XL` model, FlashUniQ cut its size by another **14%**, accelerated inference by **~28%**, and kept the exact same aggregate benchmark score (**89.00% → 89.00%**) — with **no manual calibration**.
 
 ![FlashUniQ Architecture Pipeline](assets/pipeline.svg)
 
@@ -39,7 +41,7 @@ FlashUniQ was also briefly tested with MTP speculative decoding and showed a cle
 | **Gemma 4 12B** | **FlashUniQ (`MIPS=1, MTP=0`)** | **30.39 tok/s** | 7.22 GB, pure 1-tok decode |
 | **Gemma 4 12B** | **FlashUniQ + MTP + ngram-mod (`MIPS=0`)** | **52.73 tok/s** | 80% draft accept (`270/337`), ~2× `BF16 + MTP` |
 
-> **Tip for MTP:** Set `MIPS_LM_HEAD=0` when running speculative verification (`MTP` / `ngram-mod`), where Metal's tiled `mul_mm` amortizes the LM head across drafted tokens (`52.73` vs `42.94 tok/s`). Keep `MIPS_LM_HEAD=1` for pure single-token decode (`MTP=0`) for a bit-exact +3.5% to +10% boost.
+> **Tip for MTP:** Keep `MIPS_LM_HEAD=0` (default) when running speculative verification (`MTP` / `ngram-mod`), where Metal's tiled `mul_mm` amortizes the LM head across drafted tokens (`52.73` vs `42.94 tok/s`).
 
 ### Context Window Note
 * **Benchmarked windows:** Single-stream speed tests ran at `2k–8k` context (`15k–30k` during batched 160-Q evaluations), and long-context serving was verified up to **`128k`** (`-c 128000 --kv-unified`) in OpenCode.
@@ -52,7 +54,15 @@ FlashUniQ was also briefly tested with MTP speculative decoding and showed a cle
 1. **Hadamard Rotation (`H₁₆`):** Rotates every 16-weight block offline to flatten outliers into an isotropic Gaussian — orthogonal, zero extra storage.
 2. **Universal 1 KB 2D Codebook (`VQ2D_K256`, 4.25 bpw):** Pairs weights in 2D and maps them via an `O(1)` Voronoi grid to a single fixed 256-entry codebook (`converter/C256.npy`) shared across all models. At inference, Metal loads the 1 KB codebook once per threadgroup into 32-bank SRAM and runs native FMA.
 3. **Automatic Sensitive-Tensor Sparing:** Norms, biases, convs, routers, `attn_k/v`, loop control gates, embeddings, and LM heads are spared (or quantized to lossless `Q8_0` when converting from `BF16`/`F16`).
-4. **Exact 2-Stage MIPS LM Head:** On-GPU at load time (<50 ms), builds a 2-bit sketch of `Q8_0`/`Q6_K`/`Q5_K` LM heads (`vocab ≥ 100k`), filters via **unconditional strided Top-2** (`≤0.8%` of vocab, scale-invariant across softcapped & non-softcapped models), and computes exact Stage-2 logits (100% bit-exact).
+4. **Optional 2-Stage MIPS LM Head (`MIPS=0` by default):** Experimental secondary kernel described below.
+
+## Optional: 2-Stage MIPS LM Head (Experimental)
+
+FlashUniQ also includes an opt-in **2-Stage Maximum Inner Product Search (MIPS) LM Head** (`MIPS=1` / `MIPS_LM_HEAD=1`). At model load time (<50 ms), it builds a 2-bit sketch of large `Q8_0`/`Q6_K`/`Q5_K` LM heads (`vocab ≥ 100k`) on the GPU, runs a fast Stage-1 scan keeping the **Top-2** rows from every 256-row strided bucket (`≤0.8%` of vocab, scale-invariant), and evaluates exact Stage-2 dot products only on those candidates.
+
+* **Status:** Secondary / experimental feature — **disabled by default (`MIPS=0`)** and requires further testing before general use.
+* **Measured upside:** +3.5% to +10% on pure single-stream greedy decode (`MTP=0`).
+* **Known caveats:** Only validated on greedy (`temp=0`) single-stream decoding. Non-candidate tokens are masked to `-1e9`, so it can clip tail tokens under sampling (`temp > 0` / `top_k` / `top_p`), invalidates full-vocab perplexity/logprobs, and is **slower** than stock `mul_mm` during MTP speculative decoding.
 
 ---
 
@@ -94,11 +104,14 @@ python3 converter/flashuniq_convert.py \
 
 ### 3. Run on Mac (`llama-server`)
 ```bash
-# Standard decode (VQLUT_KERNEL=2 and MIPS=1 enabled by default)
+# Standard decode (VQLUT_KERNEL=2, MIPS=0 enabled by default)
 CTX_SIZE=8192 PORT=8080 ./scripts/run_mac.sh /path/to/model-flashuniq.gguf
 
+# Optional experimental 2-stage MIPS LM head (single-stream greedy only)
+MIPS=1 CTX_SIZE=8192 PORT=8080 ./scripts/run_mac.sh /path/to/model-flashuniq.gguf
+
 # Long context + MTP speculative decoding (e.g. Gemma 4 12B at 128k context)
-MIPS=0 CTX_SIZE=128000 ./scripts/run_mac.sh /path/to/gemma12b-flashuniq.gguf \
+CTX_SIZE=128000 ./scripts/run_mac.sh /path/to/gemma12b-flashuniq.gguf \
   --kv-unified --jinja \
   --model-draft /path/to/mtp-gemma-4-12b-it.gguf \
   --spec-type ngram-mod,draft-mtp --spec-draft-n-max 3 \
@@ -108,7 +121,7 @@ MIPS=0 CTX_SIZE=128000 ./scripts/run_mac.sh /path/to/gemma12b-flashuniq.gguf \
 Or run `llama-server` directly:
 ```bash
 DYLD_LIBRARY_PATH="$PWD/llama-build/bin:$HOME/.unsloth/llama.cpp/build/bin" \
-VQLUT_KERNEL=2 MIPS_LM_HEAD=1 \
+VQLUT_KERNEL=2 MIPS_LM_HEAD=0 \
 "$HOME/.unsloth/llama.cpp/llama-server" \
   -m /path/to/model-flashuniq.gguf -ngl 999 -fa on -c 8192 --port 8080
 ```

@@ -2,7 +2,7 @@
 # Launch a FlashUniQ GGUF model on Apple Silicon with llama-server.
 # Usage:
 #   ./scripts/run_mac.sh model.gguf [extra llama-server flags...]
-#   MIPS=0 ./scripts/run_mac.sh model.gguf --model-draft mtp.gguf --spec-type ngram-mod,draft-mtp ...
+#   MIPS=1 ./scripts/run_mac.sh model.gguf   # optional experimental 2-stage MIPS LM head (greedy single-stream only)
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
@@ -22,7 +22,7 @@ shift
 
 export DYLD_LIBRARY_PATH="$REPO_ROOT/llama-build/bin:$LLAMA_DIR/build/bin${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export VQLUT_KERNEL="${VQLUT_KERNEL:-2}"
-export MIPS_LM_HEAD="${MIPS:-1}"
+export MIPS_LM_HEAD="${MIPS:-0}"
 
 exec "$SERVER_BIN" \
     -m "$MODEL_PATH" \
