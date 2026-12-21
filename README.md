@@ -12,7 +12,7 @@ Convert any GGUF model (`BF16`, `Q8`, `Q4_K_XL`, `NVFP4`) in **7–30 seconds** 
 
 ## Benchmarks (Apple M5 Pro, 64 GB Unified Memory)
 
-Tested across **6 models, 4 distinct architecture families** (Hybrid Gated-DeltaNet MoE, Dense SWA/Shared-KV, 2× Looped Dense 3B, 3× Looped NVFP4 MoE), and **4 source precisions** (`BF16`, `UD-Q8_K_XL`, `UD-Q4_K_XL`, native `NVFP4`).
+Tested across **7 models, 5 distinct architecture families** (Gated-Attention 16:1 GQA Dense, Hybrid Gated-DeltaNet MoE, Dense SWA/Shared-KV, 2× Looped Dense 3B, 3× Looped NVFP4 MoE), and **4 source precisions** (`BF16`, `UD-Q8_K_XL`, `UD-Q4_K_XL`, native `NVFP4`).
 
 ![Cross-Architecture Speedup and Accuracy](assets/benchmarks.svg)
 
@@ -22,6 +22,7 @@ Accuracy is evaluated on the Unsloth 4-benchmark suite (**MMLU-Pro, GSM8K, MATH-
 
 | Model | Architecture | Source Quant | Size (Before → After) | Convert Time | Single-Stream Speedup | Unsloth Accuracy (Before → After) |
 |---|---|---|---:|---:|---:|---:|
+| **Muse Glimmer 1.5 (30B)** | Gated-Attn 16:1 GQA Dense (202k) | `BF16` *(51/52 GPU)* | 55.73 → **16.34 GB** (−70.7%) | **41.7s** | **+359.7%** *(4.60×, w/ MIPS)* | **90.00% → 90.00%** *(+0.00 pp; beats UD-Q4 88.75%)* |
 | **Qwen4-35B-A3B** | Hybrid Gated-DeltaNet MoE (248k) | `UD-Q4_K_XL` | 36.24 → **31.18 GB** (−14.0%) | ~40s | **+28.4%** *(w/ MTP)* | **89.00% → 89.00%** *(+0.00 pp)* |
 | **Gemma 4 31B** | Dense SWA/Full + Shared KV (262k) | `UD-Q4_K_XL` | 18.82 → **16.90 GB** (−10.2%) | ~25s | **+1.2% / +5.5%** *(steady/cold)* | **88.12% → 88.12%** *(+0.00 pp)* |
 | **Gemma 4 31B Q8** | Dense SWA/Full + Shared KV (262k) | `UD-Q8_K_XL` | 35.02 → **18.41 GB** (−47.4%) | ~25s | **+71.0%** *(1.71×, w/ MIPS)* | **89.38% → 88.12%** *(−1.25 pp, ties UD-Q4)* |
