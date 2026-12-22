@@ -455,14 +455,65 @@
          }
      }
  }
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -134,6 +134,8 @@
+         case GGML_TYPE_Q5_1:
+         case GGML_TYPE_Q2_K:
+         case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_IQ3_S:
+         case GGML_TYPE_MXFP4:
+         case GGML_TYPE_NVFP4:
+             return 3;
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -1053,7 +1053,24 @@
+@@ -914,6 +914,10 @@
+         nsg = GGML_METAL_MMA_NSG_FEW_ROWS;
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+         nsg = GGML_METAL_MMA_NSG_MID_ROWS;
++    }
++    // For VQ2D_K256/K64 with rt==2, capping nsg<=8 keeps nt=4 within 16KB smem (2x better activation H16 reuse!)
++    if ((type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S) && res.rt == 2 && ne01 > GGML_METAL_MMA_FEW_ROWS && nsg > 8) {
++        nsg = 8;
+     }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
  
+@@ -952,7 +956,15 @@
+     // the specialized kernels unroll over a compile-time row length
+     const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
+ 
+-    snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
++    const bool use_vqlut_mma = ((tsrc0 == GGML_TYPE_IQ4_XS || tsrc0 == GGML_TYPE_IQ3_S) &&
++                                tsrc1 == GGML_TYPE_F32 && (op->src[0]->ne[0] % 256) == 0 &&
++                                vqlut_get_kernel() == 2);
++    if (use_vqlut_mma) {
++        const bool is256 = (tsrc0 == GGML_TYPE_IQ4_XS);
++        snprintf(base, 256, "kernel_mul_mv_mma_vqlut%d_f32_nt%d_rt%d", is256 ? 256 : 64, nt, rt);
++    } else {
++        snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
++    }
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+@@ -973,6 +985,12 @@
+ 
+     res.nsg  = nsg;
+     res.smem = ggml_metal_mul_mv_mma_smem(nsg, nt, rt);
++    if (use_vqlut_mma) {
++        const size_t cb_bytes = (tsrc0 == GGML_TYPE_IQ4_XS) ? 1024 : 256;
++        if (res.smem < cb_bytes) {
++            res.smem = cb_bytes;
++        }
++    }
+ 
+     res.nr0 = GGML_METAL_MMA_TILE*nt;
+     res.nr1 = GGML_METAL_MMA_TILE*rt;
+@@ -1054,6 +1072,23 @@
      return res;
  }
-+
  
++
 +#include <atomic>
 +#include <cstdlib>
 +static std::atomic<int> g_vqlut_kernel{-1};
@@ -482,7 +533,7 @@
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
      GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
-@@ -1275,6 +1292,17 @@
+@@ -1275,6 +1310,17 @@
      const int16_t r3 = (int16_t) (ne13 / ne03);
  
      snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
@@ -500,7 +551,7 @@
      snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
  
      ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-@@ -1583,6 +1611,21 @@
+@@ -1583,6 +1629,21 @@
      };
  
      snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
@@ -524,14 +575,19 @@
      ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -388,6 +388,7 @@
+@@ -388,7 +388,12 @@
  // Metal buffer based on the host memory pointer
  //
  struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
 +struct ggml_metal_buffer_id ggml_metal_buffer_get_raw_id(ggml_metal_buffer_t buf, size_t offs);
  
++void vqlut_set_kernel(int mode);
++int  vqlut_get_kernel(void);
++void ggml_metal_mips_free(void);
++
  #ifdef __cplusplus
  }
+ #endif
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -1385,7 +1385,9 @@
@@ -574,12 +630,10 @@
  #include "ggml-metal-ops.h"
  
  #include "ggml.h"
-@@ -29,6 +30,73 @@
-     ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buffer->context;
- 
+@@ -31,6 +32,73 @@
      return ggml_metal_buffer_get_id(ctx, t);
-+}
-+
+ }
+ 
 +
 +#include <cstdlib>
 +#include <cstring>
@@ -645,9 +699,11 @@
 +        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
 +    }
 +    return res;
- }
- 
++}
++
  struct ggml_metal_op {
+     ggml_metal_op(
+         ggml_metal_device_t dev,
 @@ -2710,7 +2778,95 @@
  
      ggml_metal_library_t lib = ctx->lib;
@@ -667,7 +723,7 @@
 +        auto bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
 +        auto bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
 +        auto bid_dst  = ggml_metal_get_buffer_id(op);
-+
+ 
 +        mips_kargs_host margs = { ne00, ne01, nb01, margin, max_cand };
 +        bool needs_build = (g_mips_cache.buf == nullptr ||
 +                            g_mips_cache.src_metal != bid_src0.metal ||
@@ -727,7 +783,7 @@
 +        ggml_metal_encoder_set_buffer(enc, bid_cand, 3);
 +        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t)((ne01 + 255) / 256), 1, 1, 256, 1, 1);
 +        ggml_metal_encoder_memory_barrier(enc);
- 
++
 +        // 3. Exact Q6_K dot product ONLY on surviving candidates
 +        auto p_s2 = get_simple_pipeline(lib, op->src[0]->type == GGML_TYPE_Q8_0 ? "kernel_mips_stage2_q8_0" : (op->src[0]->type == GGML_TYPE_Q5_K ? "kernel_mips_stage2_q5k" : "kernel_mips_stage2_q6k"));
 +        ggml_metal_encoder_set_pipeline(enc, p_s2);
@@ -744,7 +800,7 @@
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
      GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
      GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
-@@ -2832,6 +2988,91 @@
+@@ -2832,8 +2988,127 @@
  
      if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
          return ggml_metal_op_fwht(ctx, idx);
@@ -835,11 +891,48 @@
 +        return 1;
      }
  
++    // Zero-barrier in-register BS=2 direct kernel for VQ2D_K256 / VQ2D_K64 (ne11 == 2)
++    // (ne11 = 3..16 routes to native VQ2D MMA kernels via ggml_metal_op_mul_mat_use_mma)
++    if ((op->src[0]->type == GGML_TYPE_IQ4_XS || op->src[0]->type == GGML_TYPE_IQ3_S) &&
++        op->src[1]->type == GGML_TYPE_F32 &&
++        (op->src[0]->ne[0] % 256) == 0 && op->src[1]->ne[1] == 2 &&
++        !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
++        op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
++        op->src[1]->nb[0] == sizeof(float) && (op->src[1]->nb[1] % 16) == 0 &&
++        (op->src[1]->nb[2] % 16) == 0 && (op->src[1]->nb[3] % 16) == 0 &&
++        vqlut_get_kernel() == 2) {
++        GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
++        GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
++        GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
++        GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
++        GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
++        const int16_t r2 = ne12/ne02;
++        const int16_t r3 = ne13/ne03;
++        const bool is256 = (op->src[0]->type == GGML_TYPE_IQ4_XS);
++        auto pipeline = get_simple_pipeline(lib, is256 ? "kernel_mul_mv_vqlut256_direct_bs2_f32" : "kernel_mul_mv_vqlut64_direct_bs2_f32");
++        ggml_metal_kargs_mul_mv args = {
++            ne00, ne01, ne02, nb00, nb01, nb02, nb03,
++            ne10, ne11, ne12, nb10, nb11, nb12, nb13,
++            ne0,  ne1,  4,    r2,   r3,
++        };
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, is256 ? 1024 : 256, 0);
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 7)/8, 1, ne12*ne13, 32, 2, 1);
++        return 1;
++    }
++
      if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
-@@ -3086,6 +3327,29 @@
+         return ggml_metal_op_mul_mat_mma(ctx, idx);
+     }
+@@ -3085,6 +3360,29 @@
+     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
      ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
      ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
- 
++
 +    // Pillar 4A: Column-Major VQ2D_K256 ffn_down_exps + Dynamic SwiGLU Neuron Masking
 +    if (env_flag("SWIGLU_COLMAJOR", 0) &&
 +        op->src[0]->type == GGML_TYPE_IQ4_XS && op->src[1]->type == GGML_TYPE_F32 &&
@@ -862,11 +955,10 @@
 +        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t)(ne01 / 256), 1, (uint32_t)(ne20 * ne21), 32, 1, 1);
 +        return 1;
 +    }
-+
+ 
      const uint32_t r2 = 1;
      const uint32_t r3 = 1;
- 
-@@ -3241,7 +3505,10 @@
+@@ -3241,7 +3539,10 @@
          ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
  
          const int64_t _ne1 = 1;
@@ -878,7 +970,7 @@
  
          ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
  
-@@ -6361,6 +6628,17 @@
+@@ -6361,6 +6662,17 @@
          scale = ggml_get_op_params_f32(weights, 0);
      }
  
@@ -896,7 +988,7 @@
      ggml_metal_kargs_topk_moe args = {
          /*.ne01      =*/ (int32_t) n_tokens,
          /*.nb01      =*/ logits->nb[1],
-@@ -6368,6 +6646,8 @@
+@@ -6368,6 +6680,8 @@
          /*.clamp =*/ clamp,
          /*.bias  =*/ bias,
          /*.scale =*/ scale,
@@ -1390,7 +1482,7 @@
  template <typename type4x4>
 --- a/ggml/src/ggml-metal/kernels/mul_mv.metal
 +++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
-@@ -3550,3 +3550,1811 @@
+@@ -3550,3 +3550,1902 @@
  template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
  template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
  template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
@@ -2610,12 +2702,12 @@
 +
 +
 +// ============================================================================
-+// BATCHED VQ2D_K256 v2 (ne11 = 2..8) — Low-Register 4-SG Parallel-H16 + 1x DRAM!
-+// Grid: x = ceil(ne01 / 8), y = 1, z = ne12 * ne13. NSG = 4 (128 threads), NR0 = 2.
-+// Shmem: 8 * 256 * sizeof(float) = 8192 bytes (holds H16-rotated activations for all nt<=8 tokens).
++// ZERO-BARRIER IN-REGISTER BS=2 VQ2D_K256 & VQ2D_K64 DIRECT KERNELS
++// NSG = 2 (64 threads), NR0 = 4 per SG -> 8 rows/TG, 1 KB / 256 B sm_cb ONLY, ZERO loop barriers!
++// Reads weights ONCE across both tokens (ne11 == 2); ne11 = 3..16 uses native VQ2D MMA kernels!
 +// ============================================================================
-+[[host_name("kernel_mul_mv_vqlut256_batched_f32")]]
-+kernel void kernel_mul_mv_vqlut256_batched_f32(
++[[host_name("kernel_mul_mv_vqlut256_direct_bs2_f32")]]
++kernel void kernel_mul_mv_vqlut256_direct_bs2_f32(
 +        constant ggml_metal_kargs_mul_mv & args,
 +        device const char * src0,
 +        device const char * src1,
@@ -2625,8 +2717,6 @@
 +        ushort tiisg [[thread_index_in_simdgroup]],
 +        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
 +    const int nb = args.ne00 / 256;
-+    const int nt = args.ne11; // 2..8
-+
 +    const int i12 = tgpig.z % args.ne12;
 +    const int i13 = tgpig.z / args.ne12;
 +    const int i02 = i12 / args.r2;
@@ -2637,28 +2727,37 @@
 +    device float * dst_base = (device float *)dst + (uint64_t)i13 * args.ne12 * args.ne1 * args.ne0
 +                            + (uint64_t)i12 * args.ne1 * args.ne0;
 +
-+    // 4 SGs * 2 rows = 8 rows per TG
-+    const int first_row = (tgpig.x * 4 + sgitg) * 2;
++    const int first_row = (tgpig.x * 2 + sgitg) * 4;
 +    const int g64 = tiisg >> 3;
 +    const uint sh = (tiisg & 1u) ? 8u : 0u;
 +
-+    device const block_vqlut256 * row0 = (device const block_vqlut256 *)(src0 + offset0 + (uint64_t)min(first_row + 0, args.ne01 - 1) * args.nb01);
-+    device const block_vqlut256 * row1 = (device const block_vqlut256 *)(src0 + offset0 + (uint64_t)min(first_row + 1, args.ne01 - 1) * args.nb01);
++    threadgroup half2 * sm_cb = (threadgroup half2 *)shmem;
++    const int tid_cb = sgitg * 32 + tiisg; // 0..63
++    sm_cb[tid_cb +   0] = half2(VQLUT_C256[tid_cb +   0]);
++    sm_cb[tid_cb +  64] = half2(VQLUT_C256[tid_cb +  64]);
++    sm_cb[tid_cb + 128] = half2(VQLUT_C256[tid_cb + 128]);
++    sm_cb[tid_cb + 192] = half2(VQLUT_C256[tid_cb + 192]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
 +
-+    threadgroup float4 * sy = (threadgroup float4 *)shmem; // [8 tokens][64 float4 = 256 floats]
++    device const block_vqlut256 * row_ptrs[4];
++    FOR_UNROLL (int r = 0; r < 4; ++r) {
++        int rr = min(first_row + r, args.ne01 - 1);
++        row_ptrs[r] = (device const block_vqlut256 *)(src0 + offset0 + (uint64_t)rr * args.nb01);
++    }
 +
-+    float sum0[8], sum1[8];
-+    for (int t = 0; t < nt; ++t) { sum0[t] = 0.0f; sum1[t] = 0.0f; }
++    device const float * y0 = (device const float *)(src1 + base_off1);
++    device const float * y1 = (device const float *)(src1 + base_off1 + args.nb11);
++
++    float sum0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float sum1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 +
 +    for (int ib = 0; ib < nb; ++ib) {
-+        if (ib > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-+
-+        // Parallel in-register H_16 across the 4 SGs (each SG rotates up to 2 tokens!)
 +        const int base = ib * 256 + tiisg * 8;
-+        for (int t = int(sgitg); t < nt; t += 4) {
-+            device const float * y = (device const float *)(src1 + (uint64_t)t * args.nb11 + base_off1);
-+            float4 a = ((device const float4 *)(y + base))[0];
-+            float4 b = ((device const float4 *)(y + base))[1];
++        float4 ra[2], rb[2];
++        device const float * y_ptrs[2] = { y0, y1 };
++        FOR_UNROLL (int t = 0; t < 2; ++t) {
++            float4 a = ((device const float4 *)(y_ptrs[t] + base))[0];
++            float4 b = ((device const float4 *)(y_ptrs[t] + base))[1];
 +            a.x = ((VQLUT_SIGN_MASK_16 >> (sh + 0)) & 1u) ? -a.x : a.x;
 +            a.y = ((VQLUT_SIGN_MASK_16 >> (sh + 1)) & 1u) ? -a.y : a.y;
 +            a.z = ((VQLUT_SIGN_MASK_16 >> (sh + 2)) & 1u) ? -a.z : a.z;
@@ -2674,56 +2773,140 @@
 +            float4 sa = a + b, sb = a - b;
 +            float4 pa = simd_shuffle_xor(sa, 1);
 +            float4 pb = simd_shuffle_xor(sb, 1);
-+            sy[t * 64 + tiisg * 2 + 0] = ((tiisg & 1u) ? (pa - sa) : (sa + pa)) * 0.25f;
-+            sy[t * 64 + tiisg * 2 + 1] = ((tiisg & 1u) ? (pb - sb) : (sb + pb)) * 0.25f;
++            ra[t] = ((tiisg & 1u) ? (pa - sa) : (sa + pa)) * 0.25f;
++            rb[t] = ((tiisg & 1u) ? (pb - sb) : (sb + pb)) * 0.25f;
 +        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
 +
-+        // Row 0: load ONCE, multiply all nt tokens!
-+        {
-+            device const block_vqlut256 * blk = row0 + ib;
++        FOR_UNROLL (int r = 0; r < 4; ++r) {
++            device const block_vqlut256 * blk = row_ptrs[r] + ib;
 +            const uint q = ((device const uint *)blk->qs)[tiisg];
 +            const float sc = float(blk->scales[g64]);
-+            const float2 c0 = VQLUT_C256[q & 0xFFu];
-+            const float2 c1 = VQLUT_C256[(q >> 8) & 0xFFu];
-+            const float2 c2 = VQLUT_C256[(q >> 16) & 0xFFu];
-+            const float2 c3 = VQLUT_C256[q >> 24];
-+            const float4 w0 = float4(c0.x, c0.y, c1.x, c1.y) * sc;
-+            const float4 w1 = float4(c2.x, c2.y, c3.x, c3.y) * sc;
-+            for (int t = 0; t < nt; ++t) {
-+                const float4 ra = sy[t * 64 + tiisg * 2 + 0];
-+                const float4 rb = sy[t * 64 + tiisg * 2 + 1];
-+                sum0[t] += fma(ra.x, w0.x, fma(ra.y, w0.y, fma(ra.z, w0.z, ra.w * w0.w)))
-+                         + fma(rb.x, w1.x, fma(rb.y, w1.y, fma(rb.z, w1.z, rb.w * w1.w)));
-+            }
-+        }
-+        // Row 1: load ONCE, multiply all nt tokens!
-+        {
-+            device const block_vqlut256 * blk = row1 + ib;
-+            const uint q = ((device const uint *)blk->qs)[tiisg];
-+            const float sc = float(blk->scales[g64]);
-+            const float2 c0 = VQLUT_C256[q & 0xFFu];
-+            const float2 c1 = VQLUT_C256[(q >> 8) & 0xFFu];
-+            const float2 c2 = VQLUT_C256[(q >> 16) & 0xFFu];
-+            const float2 c3 = VQLUT_C256[q >> 24];
-+            const float4 w0 = float4(c0.x, c0.y, c1.x, c1.y) * sc;
-+            const float4 w1 = float4(c2.x, c2.y, c3.x, c3.y) * sc;
-+            for (int t = 0; t < nt; ++t) {
-+                const float4 ra = sy[t * 64 + tiisg * 2 + 0];
-+                const float4 rb = sy[t * 64 + tiisg * 2 + 1];
-+                sum1[t] += fma(ra.x, w0.x, fma(ra.y, w0.y, fma(ra.z, w0.z, ra.w * w0.w)))
-+                         + fma(rb.x, w1.x, fma(rb.y, w1.y, fma(rb.z, w1.z, rb.w * w1.w)));
-+            }
++            const float2 c0 = float2(sm_cb[q & 0xFFu]);
++            const float2 c1 = float2(sm_cb[(q >> 8) & 0xFFu]);
++            const float2 c2 = float2(sm_cb[(q >> 16) & 0xFFu]);
++            const float2 c3 = float2(sm_cb[q >> 24]);
++            const float d0 = fma(ra[0].x, c0.x, ra[0].y * c0.y)
++                           + fma(ra[0].z, c1.x, ra[0].w * c1.y)
++                           + fma(rb[0].x, c2.x, rb[0].y * c2.y)
++                           + fma(rb[0].z, c3.x, rb[0].w * c3.y);
++            const float d1 = fma(ra[1].x, c0.x, ra[1].y * c0.y)
++                           + fma(ra[1].z, c1.x, ra[1].w * c1.y)
++                           + fma(rb[1].x, c2.x, rb[1].y * c2.y)
++                           + fma(rb[1].z, c3.x, rb[1].w * c3.y);
++            sum0[r] = fma(sc, d0, sum0[r]);
++            sum1[r] = fma(sc, d1, sum1[r]);
 +        }
 +    }
 +
-+    for (int t = 0; t < nt; ++t) {
-+        float tot0 = simd_sum(sum0[t]);
-+        float tot1 = simd_sum(sum1[t]);
-+        if (tiisg == 0) {
-+            device float * dst_t = dst_base + (uint64_t)t * args.ne0;
-+            if (first_row + 0 < args.ne01) dst_t[first_row + 0] = tot0;
-+            if (first_row + 1 < args.ne01) dst_t[first_row + 1] = tot1;
++    device float * dst0 = dst_base;
++    device float * dst1 = dst_base + args.ne0;
++    FOR_UNROLL (int r = 0; r < 4; ++r) {
++        const float tot0 = simd_sum(sum0[r]);
++        const float tot1 = simd_sum(sum1[r]);
++        if (tiisg == 0 && first_row + r < args.ne01) {
++            dst0[first_row + r] = tot0;
++            dst1[first_row + r] = tot1;
++        }
++    }
++}
++
++[[host_name("kernel_mul_mv_vqlut64_direct_bs2_f32")]]
++kernel void kernel_mul_mv_vqlut64_direct_bs2_f32(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    const int nb = args.ne00 / 256;
++    const int i12 = tgpig.z % args.ne12;
++    const int i13 = tgpig.z / args.ne12;
++    const int i02 = i12 / args.r2;
++    const int i03 = i13 / args.r3;
++
++    const uint64_t offset0 = i02 * args.nb02 + i03 * args.nb03;
++    const uint64_t base_off1 = i12 * args.nb12 + i13 * args.nb13;
++    device float * dst_base = (device float *)dst + (uint64_t)i13 * args.ne12 * args.ne1 * args.ne0
++                            + (uint64_t)i12 * args.ne1 * args.ne0;
++
++    const int first_row = (tgpig.x * 2 + sgitg) * 4;
++    const int g32 = tiisg >> 2;
++    const uint sh = (tiisg & 1u) ? 8u : 0u;
++
++    threadgroup half2 * sm_cb = (threadgroup half2 *)shmem;
++    const int tid_cb = sgitg * 32 + tiisg; // 0..63
++    sm_cb[tid_cb] = half2(VQLUT_C64[tid_cb]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const block_vqlut64 * row_ptrs[4];
++    FOR_UNROLL (int r = 0; r < 4; ++r) {
++        int rr = min(first_row + r, args.ne01 - 1);
++        row_ptrs[r] = (device const block_vqlut64 *)(src0 + offset0 + (uint64_t)rr * args.nb01);
++    }
++
++    device const float * y0 = (device const float *)(src1 + base_off1);
++    device const float * y1 = (device const float *)(src1 + base_off1 + args.nb11);
++
++    float sum0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float sum1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++
++    for (int ib = 0; ib < nb; ++ib) {
++        const int base = ib * 256 + tiisg * 8;
++        float4 ra[2], rb[2];
++        device const float * y_ptrs[2] = { y0, y1 };
++        FOR_UNROLL (int t = 0; t < 2; ++t) {
++            float4 a = ((device const float4 *)(y_ptrs[t] + base))[0];
++            float4 b = ((device const float4 *)(y_ptrs[t] + base))[1];
++            a.x = ((VQLUT_SIGN_MASK_16 >> (sh + 0)) & 1u) ? -a.x : a.x;
++            a.y = ((VQLUT_SIGN_MASK_16 >> (sh + 1)) & 1u) ? -a.y : a.y;
++            a.z = ((VQLUT_SIGN_MASK_16 >> (sh + 2)) & 1u) ? -a.z : a.z;
++            a.w = ((VQLUT_SIGN_MASK_16 >> (sh + 3)) & 1u) ? -a.w : a.w;
++            b.x = ((VQLUT_SIGN_MASK_16 >> (sh + 4)) & 1u) ? -b.x : b.x;
++            b.y = ((VQLUT_SIGN_MASK_16 >> (sh + 5)) & 1u) ? -b.y : b.y;
++            b.z = ((VQLUT_SIGN_MASK_16 >> (sh + 6)) & 1u) ? -b.z : b.z;
++            b.w = ((VQLUT_SIGN_MASK_16 >> (sh + 7)) & 1u) ? -b.w : b.w;
++            float4 ta = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
++            a = float4(ta.x + ta.z, ta.y + ta.w, ta.x - ta.z, ta.y - ta.w);
++            float4 tb = float4(b.x + b.y, b.x - b.y, b.z + b.w, b.z - b.w);
++            b = float4(tb.x + tb.z, tb.y + tb.w, tb.x - tb.z, tb.y - tb.w);
++            float4 sa = a + b, sb = a - b;
++            float4 pa = simd_shuffle_xor(sa, 1);
++            float4 pb = simd_shuffle_xor(sb, 1);
++            ra[t] = ((tiisg & 1u) ? (pa - sa) : (sa + pa)) * 0.25f;
++            rb[t] = ((tiisg & 1u) ? (pb - sb) : (sb + pb)) * 0.25f;
++        }
++
++        FOR_UNROLL (int r = 0; r < 4; ++r) {
++            device const block_vqlut64 * blk = row_ptrs[r] + ib;
++            const uint w = vqlut64_load24(blk->qs + tiisg * 3);
++            const float sc = float(blk->d) * (float(blk->sc[g32]) * (1.0f / 255.0f));
++            const float2 c0 = float2(sm_cb[w & 63u]);
++            const float2 c1 = float2(sm_cb[(w >> 6) & 63u]);
++            const float2 c2 = float2(sm_cb[(w >> 12) & 63u]);
++            const float2 c3 = float2(sm_cb[(w >> 18) & 63u]);
++            const float d0 = fma(ra[0].x, c0.x, ra[0].y * c0.y)
++                           + fma(ra[0].z, c1.x, ra[0].w * c1.y)
++                           + fma(rb[0].x, c2.x, rb[0].y * c2.y)
++                           + fma(rb[0].z, c3.x, rb[0].w * c3.y);
++            const float d1 = fma(ra[1].x, c0.x, ra[1].y * c0.y)
++                           + fma(ra[1].z, c1.x, ra[1].w * c1.y)
++                           + fma(rb[1].x, c2.x, rb[1].y * c2.y)
++                           + fma(rb[1].z, c3.x, rb[1].w * c3.y);
++            sum0[r] = fma(sc, d0, sum0[r]);
++            sum1[r] = fma(sc, d1, sum1[r]);
++        }
++    }
++
++    device float * dst0 = dst_base;
++    device float * dst1 = dst_base + args.ne0;
++    FOR_UNROLL (int r = 0; r < 4; ++r) {
++        const float tot0 = simd_sum(sum0[r]);
++        const float tot1 = simd_sum(sum1[r]);
++        if (tiisg == 0 && first_row + r < args.ne01) {
++            dst0[first_row + r] = tot0;
++            dst1[first_row + r] = tot1;
 +        }
 +    }
 +}
@@ -3202,3 +3385,319 @@
 +    if (lane == 0) dst_t[row] = acc;
 +}
 +
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -626,3 +626,313 @@
+ MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
+ 
+ #undef MUL_MV_MMA_GEN
++
++// ============================================================================
++// FlashUniQ Native VQ2D_K256 / VQ2D_K64 Few-Row MMA Kernels (ne11 = 2..16+)
++// Rotates activations ONCE in registers via H_16*S_16 across partner lane (tiisg ^ 2)
++// and reads the 256/64-entry codebook from 32-bank threadgroup SRAM (0 barriers in K-loop!)
++// Eliminates per-weight-row inverse H_16 AND constant-cache broadcast serialization,
++// while using hardware simdgroup_multiply_accumulate + fused MUL_MAT+ADD!
++// ============================================================================
++struct block_vqlut256_mma {
++    half    scales[4];
++    uint8_t qs[128];
++};
++
++struct block_vqlut64_mma {
++    half    d;
++    uint8_t sc[8];
++    uint8_t qs[96];
++    uint8_t pad[4];
++};
++
++inline void vqlut_mma_fwht16_pair_h4(thread half4 & a, thread half4 & b, short fm) {
++    const uint sh = (fm & 1) ? 8u : 0u;
++    const half4 s0 = half4(
++        ((VQLUT_SIGN_MASK_16 >> (sh + 0)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 1)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 2)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 3)) & 1u) ? -1.0h : 1.0h);
++    const half4 s1 = half4(
++        ((VQLUT_SIGN_MASK_16 >> (sh + 4)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 5)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 6)) & 1u) ? -1.0h : 1.0h,
++        ((VQLUT_SIGN_MASK_16 >> (sh + 7)) & 1u) ? -1.0h : 1.0h);
++    a *= s0;
++    b *= s1;
++
++    half4 ta = half4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
++    a = half4(ta.x + ta.z, ta.y + ta.w, ta.x - ta.z, ta.y - ta.w) * 0.5h;
++    half4 tb = half4(b.x + b.y, b.x - b.y, b.z + b.w, b.z - b.w);
++    b = half4(tb.x + tb.z, tb.y + tb.w, tb.x - tb.z, tb.y - tb.w) * 0.5h;
++
++    half4 sa = a + b;
++    half4 sb = a - b;
++    half4 pa = simd_shuffle_xor(sa, 2);
++    half4 pb = simd_shuffle_xor(sb, 2);
++    a = ((fm & 1) ? (pa - sa) : (sa + pa)) * 0.5h;
++    b = ((fm & 1) ? (pb - sb) : (sb + pb)) * 0.5h;
++}
++
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_vqlut256_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    // Load 256-entry 2D codebook ONCE into 1 KB 32-bank threadgroup SRAM (0 barriers inside K-loop!)
++    threadgroup half2 * sm_cb = (threadgroup half2 *) shmem;
++    const int n_threads = int(NSG) * 32;
++    for (int i = int(sgitg) * 32 + int(tiisg); i < 256; i += n_threads) {
++        sm_cb[i] = half2(VQLUT_C256[i]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const block_vqlut256_mma * x[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const block_vqlut256_mma *) mul_mv_mma_src0_row(tile, args, src0, t);
++    }
++
++    device const float4 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float4 *) mul_mv_mma_src1_row(tile, args, src1, rt, e) + 4*(tile.fm/2) + 2*(tile.fm%2);
++        }
++    }
++
++    simdgroup_float8x8 mc[RT][NT];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++        }
++    }
++
++    const int nch = args.ne00 / 64;
++    const short fn_half = tile.fn >> 1; // 0..3
++
++    for (int g = sgitg; g < nch; g += NSG) {
++        // Issue weight loads early so DRAM latency overlaps with activation H_16
++        const int ib = g >> 2;
++        const short g64 = g & 3;
++        const short qs_u32_off = g64 * 8 + fn_half * 2;
++
++        uint q0_arr[NT], q1_arr[NT];
++        half sc_arr[NT];
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            device const block_vqlut256_mma * blk = x[t] + ib;
++            sc_arr[t] = blk->scales[g64];
++            device const uint * qptr = (device const uint *) blk->qs + qs_u32_off;
++            q0_arr[t] = qptr[0];
++            q1_arr[t] = qptr[1];
++        }
++
++        simdgroup_half8x8 mb[RT][8];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            half4 ha0 = half4(y[rt][0][16*g + 0]);
++            half4 ha1 = half4(y[rt][0][16*g + 1]);
++            vqlut_mma_fwht16_pair_h4(ha0, ha1, tile.fm);
++
++            half4 hb0 = half4(y[rt][1][16*g + 0]);
++            half4 hb1 = half4(y[rt][1][16*g + 1]);
++            vqlut_mma_fwht16_pair_h4(hb0, hb1, tile.fm);
++
++            FOR_UNROLL (short s = 0; s < 4; ++s) {
++                mb[rt][s    ].thread_elements()[0] = ha0[s];
++                mb[rt][s    ].thread_elements()[1] = hb0[s];
++                mb[rt][s + 4].thread_elements()[0] = ha1[s];
++                mb[rt][s + 4].thread_elements()[1] = hb1[s];
++            }
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            const half sc = sc_arr[t];
++            const uint q0 = q0_arr[t];
++            const uint q1 = q1_arr[t];
++
++            const half2 m_lo[4] = {
++                sm_cb[q0 & 0xFFu]         * sc,
++                sm_cb[(q0 >> 8) & 0xFFu]  * sc,
++                sm_cb[(q0 >> 16) & 0xFFu] * sc,
++                sm_cb[q0 >> 24]           * sc,
++            };
++            const half2 m_hi[4] = {
++                sm_cb[q1 & 0xFFu]         * sc,
++                sm_cb[(q1 >> 8) & 0xFFu]  * sc,
++                sm_cb[(q1 >> 16) & 0xFFu] * sc,
++                sm_cb[q1 >> 24]           * sc,
++            };
++
++            FOR_UNROLL (short p = 0; p < 4; ++p) {
++                simdgroup_half8x8 ma0;
++                ma0.thread_elements()[0] = m_lo[p].x;
++                ma0.thread_elements()[1] = m_hi[p].x;
++                simdgroup_half8x8 ma1;
++                ma1.thread_elements()[0] = m_lo[p].y;
++                ma1.thread_elements()[1] = m_hi[p].y;
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    simdgroup_multiply_accumulate(mc[rt][t], ma0, mb[rt][2*p + 0], mc[rt][t]);
++                    simdgroup_multiply_accumulate(mc[rt][t], ma1, mb[rt][2*p + 1], mc[rt][t]);
++                }
++            }
++        }
++    }
++
++    float acc[RT][NT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            acc[rt][t][0] = mc[rt][t].thread_elements()[0];
++            acc[rt][t][1] = mc[rt][t].thread_elements()[1];
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_vqlut64_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    threadgroup half2 * sm_cb = (threadgroup half2 *) shmem;
++    const int n_threads = int(NSG) * 32;
++    for (int i = int(sgitg) * 32 + int(tiisg); i < 64; i += n_threads) {
++        sm_cb[i] = half2(VQLUT_C64[i]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const block_vqlut64_mma * x[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const block_vqlut64_mma *) mul_mv_mma_src0_row(tile, args, src0, t);
++    }
++
++    device const float4 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float4 *) mul_mv_mma_src1_row(tile, args, src1, rt, e) + 4*(tile.fm/2) + 2*(tile.fm%2);
++        }
++    }
++
++    simdgroup_float8x8 mc[RT][NT];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++        }
++    }
++
++    const int nch = args.ne00 / 64;
++    const short fn_half = tile.fn >> 1; // 0..3
++
++    for (int g = sgitg; g < nch; g += NSG) {
++        const int ib = g >> 2;
++        const short g64 = g & 3;
++        const short g32 = g64 * 2 + (fn_half >> 1);
++        const short qs_byte_off = (g64 * 4 + fn_half) * 6;
++
++        uint w0_arr[NT], w1_arr[NT];
++        half sc_arr[NT];
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            device const block_vqlut64_mma * blk = x[t] + ib;
++            sc_arr[t] = half(float(blk->d) * (float(blk->sc[g32]) * (1.0f / 255.0f)));
++            device const uint8_t * qp = blk->qs + qs_byte_off;
++            w0_arr[t] = uint(qp[0]) | (uint(qp[1]) << 8) | (uint(qp[2]) << 16);
++            w1_arr[t] = uint(qp[3]) | (uint(qp[4]) << 8) | (uint(qp[5]) << 16);
++        }
++
++        simdgroup_half8x8 mb[RT][8];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            half4 ha0 = half4(y[rt][0][16*g + 0]);
++            half4 ha1 = half4(y[rt][0][16*g + 1]);
++            vqlut_mma_fwht16_pair_h4(ha0, ha1, tile.fm);
++
++            half4 hb0 = half4(y[rt][1][16*g + 0]);
++            half4 hb1 = half4(y[rt][1][16*g + 1]);
++            vqlut_mma_fwht16_pair_h4(hb0, hb1, tile.fm);
++
++            FOR_UNROLL (short s = 0; s < 4; ++s) {
++                mb[rt][s    ].thread_elements()[0] = ha0[s];
++                mb[rt][s    ].thread_elements()[1] = hb0[s];
++                mb[rt][s + 4].thread_elements()[0] = ha1[s];
++                mb[rt][s + 4].thread_elements()[1] = hb1[s];
++            }
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            const half sc32 = sc_arr[t];
++            const uint w0 = w0_arr[t];
++            const uint w1 = w1_arr[t];
++
++            const half2 m_lo[4] = {
++                sm_cb[w0 & 63u]         * sc32,
++                sm_cb[(w0 >> 6) & 63u]  * sc32,
++                sm_cb[(w0 >> 12) & 63u] * sc32,
++                sm_cb[(w0 >> 18) & 63u] * sc32,
++            };
++            const half2 m_hi[4] = {
++                sm_cb[w1 & 63u]         * sc32,
++                sm_cb[(w1 >> 6) & 63u]  * sc32,
++                sm_cb[(w1 >> 12) & 63u] * sc32,
++                sm_cb[(w1 >> 18) & 63u] * sc32,
++            };
++
++            FOR_UNROLL (short p = 0; p < 4; ++p) {
++                simdgroup_half8x8 ma0;
++                ma0.thread_elements()[0] = m_lo[p].x;
++                ma0.thread_elements()[1] = m_hi[p].x;
++                simdgroup_half8x8 ma1;
++                ma1.thread_elements()[0] = m_lo[p].y;
++                ma1.thread_elements()[1] = m_hi[p].y;
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    simdgroup_multiply_accumulate(mc[rt][t], ma0, mb[rt][2*p + 0], mc[rt][t]);
++                    simdgroup_multiply_accumulate(mc[rt][t], ma1, mb[rt][2*p + 1], mc[rt][t]);
++                }
++            }
++        }
++    }
++
++    float acc[RT][NT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            acc[rt][t][0] = mc[rt][t].thread_elements()[0];
++            acc[rt][t][1] = mc[rt][t].thread_elements()[1];
++        }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<1, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<2, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<4, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<1, 2>;
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<2, 2>;
++template [[host_name("kernel_mul_mv_mma_vqlut256_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut256_f32<4, 2>;
++
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<1, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<2, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<4, 1>;
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<1, 2>;
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<2, 2>;
++template [[host_name("kernel_mul_mv_mma_vqlut64_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_vqlut64_f32<4, 2>;

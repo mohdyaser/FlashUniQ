@@ -30,19 +30,19 @@ Accuracy is evaluated on the Unsloth 4-benchmark suite (**MMLU-Pro, GSM8K, MATH-
 | **Nanbeige4.3-3B** | 2× Looped Dense 3B (166k untied) | `BF16` | 8.34 → **2.84 GB** (−66.0%) | **7.0s** | **+154.2%** *(2.54×; +3.2% vs Q4_K_M)* | **65.62% → 61.88%** *(exact tie w/ official Q4_K_M)* |
 | **Inkling-2-Mini** | 3× Looped Sparse MoE (201k, NVFP4) | `UD-Q4_K_XL` | 17.63 → **15.92 GB** (−9.7%) | 29.5s | **+6.6%** *(+2.8% batched)* | **81.88% → 81.88%** *(+0.00 pp)* |
 
-### 2. Multi-Token Prediction (MTP) / Speculative Decoding
+### 2. Multi-Token Prediction (MTP) & Batched Serving (`BS = 2..16` Hardware MMA)
 
-FlashUniQ was also briefly tested with MTP speculative decoding and showed a clear additive advantage on top of weight compression:
+With fused in-register $H_{16}$ activation rotation inside `direct_bs2` (`BS = 2`) and Apple Silicon `simdgroup_half8x8` hardware MMA (`BS = 3..16`), FlashUniQ accelerates both speculative MTP verification and concurrent multi-slot serving — outperforming calibrated upstream `Q4_K` checkpoints at `-np 8` and `-np 12`:
 
-| Model | Config | Measured Decode Speed | Notes |
-|---|---|---:|---|
-| **Qwen4-35B-A3B** | `UD-Q4_K_XL` baseline | 55.86 tok/s | Single-stream (`N=90`) |
-| **Qwen4-35B-A3B** | **FlashUniQ + built-in MTP** | **71.71 tok/s (+28.4%)** | 89.00% exact tie (300-Q) |
-| **Gemma 4 12B** | Unsloth `BF16 + MTP + ngram-mod` | ~25–30 tok/s | 23.83 GB + draft model |
-| **Gemma 4 12B** | **FlashUniQ (`MIPS=1, MTP=0`)** | **30.39 tok/s** | 7.22 GB, pure 1-tok decode |
-| **Gemma 4 12B** | **FlashUniQ + MTP + ngram-mod (`MIPS=0`)** | **52.73 tok/s** | 80% draft accept (`270/337`), ~2× `BF16 + MTP` |
+| Model | Workload / Config | Upstream Reference | **FlashUniQ** | Gain / Notes |
+|---|---|---:|---:|---|
+| **Gemma 4 12B** | Single-stream (`MIPS=0, MTP=0`) | 5.96 tok/s (`BF16`) | **31.41 tok/s** | 7.22 GB, pure 1-tok coding prompt |
+| **Gemma 4 12B** | **MTP + `ngram-mod` (`BS=4, MIPS=0`)** | ~25–30 tok/s (`BF16 + MTP`) | **64.50 tok/s** | **>2.1×** `BF16 + MTP` (up +27.5% w/ VQ2D MMA) |
+| **Qwen4-35B-A3B** | **Built-in MTP (`N=90` / coding `BS=4`)** | 55.86 tok/s (`UD-Q4_K_XL`) | **71.71 / 81.54 tok/s** | **+28.4%** 30-prompt suite; up to **81.5 tok/s** w/ MMA |
+| **Muse Glimmer 1.5 (30B)** | **Concurrent Batched (`-np 8`)** | 83.29 tok/s (`UD-Q4_K_XL`) | **94.17 tok/s** | **+13.1% vs `UD-Q4_K_XL`** (+39.5% w/ VQ2D MMA) |
+| **Nanbeige4.3-3B** | **Concurrent Batched (`-np 12`)** | 262.89 tok/s (`Q4_K_M`) | **292.42 tok/s** | **+11.2% vs `Q4_K_M`** (+17.7% w/ VQ2D MMA) |
 
-> **Tip for MTP:** Keep `MIPS_LM_HEAD=0` (default) when running speculative verification (`MTP` / `ngram-mod`), where Metal's tiled `mul_mm` amortizes the LM head across drafted tokens (`52.73` vs `42.94 tok/s`).
+> **Tip for MTP & Batched Serving:** Keep `MIPS_LM_HEAD=0` (default) when running speculative verification (`MTP` / `ngram-mod`) or concurrent batches (`-np 2+`), where Metal's tiled MMA / `mul_mm` amortizes the LM head across tokens.
 
 ### Context Window Note
 * **Benchmarked windows:** Single-stream speed tests ran at `2k–8k` context (`15k–30k` during batched 160-Q evaluations), and long-context serving was verified up to **`128k`** (`-c 128000 --kv-unified`) in OpenCode.
@@ -53,7 +53,7 @@ FlashUniQ was also briefly tested with MTP speculative decoding and showed a cle
 ## How It Works
 
 1. **Hadamard Rotation (`H₁₆`):** Rotates every 16-weight block offline to flatten outliers into an isotropic Gaussian — orthogonal, zero extra storage.
-2. **Universal 1 KB 2D Codebook (`VQ2D_K256`, 4.25 bpw):** Pairs weights in 2D and maps them via an `O(1)` Voronoi grid to a single fixed 256-entry codebook (`converter/C256.npy`) shared across all models. At inference, Metal loads the 1 KB codebook once per threadgroup into 32-bank SRAM and runs native FMA.
+2. **Universal 1 KB 2D Codebook (`VQ2D_K256`, 4.25 bpw):** Pairs weights in 2D and maps them via an `O(1)` Voronoi grid to a single fixed 256-entry codebook (`converter/C256.npy`) shared across all models. At inference, Metal loads the 1 KB codebook once per threadgroup into 32-bank SRAM and executes zero-barrier native FMA (`BS = 1..2`, up to **245 GB/s**) and fused `simdgroup_half8x8` hardware MMA (`BS = 3..16`).
 3. **Automatic Sensitive-Tensor Sparing:** Norms, biases, convs, routers, `attn_k/v`, loop control gates, embeddings, and LM heads are spared (or quantized to lossless `Q8_0` when converting from `BF16`/`F16`).
 4. **Optional 2-Stage MIPS LM Head (`MIPS=0` by default):** Experimental secondary kernel described below.
 
@@ -132,7 +132,7 @@ VQLUT_KERNEL=2 MIPS_LM_HEAD=0 \
 ## Current Scope & Limitations
 * **Apple Silicon Metal only** (CUDA/Vulkan ports are future work; includes a CPU dequantizer fallback in `ggml-quants.c`).
 * Tensors with inner dimension `ne00 % 256 != 0` (e.g., `ffn_down_exps` with `ne00=1152` on Inkling-2-Mini) are automatically left untouched.
-* Optimized for low-latency decode (`batch 1–8`); very large concurrent batches (`-np 12+`) fall back to dequant-based paths until a tiled `mul_mm` kernel is added.
+* Native zero-barrier SRAM FMA (`BS = 1..2`) and fused `simdgroup_half8x8` hardware MMA (`BS = 3..16`) kernels cover single-stream decode, MTP speculative verification, and concurrent batches up to `-np 16`; larger prefill/batch tiles (`BS >= 17`) route automatically to Metal's `mul_mm` path.
 * Uses `GGML_TYPE_IQ4_XS` as the GGUF wire slot for `VQ2D_K256` (136 B / 256 weights = 4.25 bpw), so FlashUniQ GGUFs require the patched `libggml-metal` / `libggml-base`.
 
 ## License

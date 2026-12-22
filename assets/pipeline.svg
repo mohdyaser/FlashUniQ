@@ -75,7 +75,7 @@
   <text x="58" y="290" fill="#34d399" font-size="13.5" font-weight="700">A. Fused Shared-Memory VQ2D_K256 + H₁₆ Kernel</text>
   <text x="58" y="311" fill="#c9d1d9" font-size="11.8">• Loads 1 KB universal codebook once/TG into 32-bank SRAM</text>
   <text x="58" y="331" fill="#c9d1d9" font-size="11.8">• Applies H₁₆ on-the-fly to activations in SIMD registers</text>
-  <text x="58" y="351" fill="#c9d1d9" font-size="11.8">• Native GPU FMA (~237 GB/s on M5 Pro) · Dense &amp; MoE</text>
+  <text x="58" y="351" fill="#c9d1d9" font-size="11.8">• Native FMA &amp; SIMD MMA (~245 GB/s · BS 1–16) · Dense &amp; MoE</text>
 
   <!-- Right kernel card -->
   <rect x="490" y="268" width="430" height="102" rx="8" fill="#0d1117" stroke="#363462" stroke-width="1.2"/>
